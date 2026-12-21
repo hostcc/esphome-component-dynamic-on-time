@@ -7,6 +7,7 @@ from esphome.const import (
     CONF_ON_TIME,
     CONF_HOUR,
     CONF_MINUTE,
+    __version__ as ESPHOME_VERSION,
 )
 import esphome.config_validation as cv
 import esphome.codegen as cg
@@ -28,6 +29,13 @@ CONF_FRI = 'fri'
 CONF_SAT = 'sat'
 CONF_SUN = 'sun'
 CONF_DISABLED = 'disabled'
+
+# ESPHome 2026.12.0 removed time::CronTrigger. From that version the clock
+# delivers once-a-second callbacks sized by TIME_ON_TIME_COUNT.
+_CLOCK_CALLBACKS = cv.Version.parse(ESPHOME_VERSION) >= cv.Version(2026, 12, 0)
+if _CLOCK_CALLBACKS:
+    # Shares CORE state with the time component's TIME_ON_TIME_COUNT counter.
+    _request_on_time_slot = cg.slot_counter("TIME_ON_TIME_COUNT")
 
 dynamic_on_time_ns = cg.esphome_ns.namespace("dynamic_on_time")
 # pylint: disable=invalid-name
@@ -56,19 +64,17 @@ async def to_code(config):
     '''
     Generates code from YAML definition.
     '''
-    # ESPHome 2026.9.0 (esphome#18750) compiles CronTrigger only when
+    # ESPHome 2026.9.0 (esphome#18750) compiles time triggers only when
     # USE_TIME_TRIGGERS is set. Stock time codegen emits that define only
     # for YAML time.on_time / time.on_time_sync, so host and ESP32 builds
-    # fail with:
-    #   no type named 'CronTrigger' in namespace 'esphome::time'
-    # This component owns a CronTrigger for dynamic_on_time.on_time, so it
-    # must emit the define itself (also keeps time/automation.cpp in the
-    # firmware).
+    # fail without it. This component owns the dynamic on_time path, so it
+    # must emit the define itself.
     cg.add_define("USE_TIME_TRIGGERS")
 
+    rtc = await cg.get_variable(config[CONF_RTC])
     var = cg.new_Pvariable(
         config[CONF_ID],
-        await cg.get_variable(config[CONF_RTC]),
+        rtc,
         await cg.get_variable(config[CONF_HOUR]),
         await cg.get_variable(config[CONF_MINUTE]),
         await cg.get_variable(config[CONF_MON]),
@@ -81,6 +87,17 @@ async def to_code(config):
         await cg.get_variable(config[CONF_DISABLED]),
     )
     await cg.register_component(var, config)
+
+    if _CLOCK_CALLBACKS:
+        # One callback slot per instance on this clock. The key matches the
+        # time component so YAML on_time entries and dynamic_on_time share
+        # the per-clock TIME_ON_TIME_COUNT.
+        _request_on_time_slot(str(rtc))
+        cg.add(rtc.start_on_time_checks())
+        trigger = var
+        for conf in config[CONF_ON_TIME]:
+            await automation.build_automation(trigger, [], conf)
+        return
 
     # Attach on_time automations to the owned CronTrigger and save the
     # Automation* so schedule resets can restore set_automation_parent().
